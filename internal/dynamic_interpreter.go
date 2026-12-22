@@ -34,6 +34,7 @@ type Interpreter struct {
 	trace         *blockTrace
 	tuples        map[string][]symbolic.SymbolicExpression
 	lvalues       map[string]memoryLocation
+	lengths       map[string]symbolic.SymbolicExpression
 }
 
 type memoryLocation struct {
@@ -90,6 +91,7 @@ func newInterpreter(analyser *Analyser, function *ssa.Function) Interpreter {
 		trace:   &blockTrace{block: function.Blocks[0]},
 		tuples:  make(map[string][]symbolic.SymbolicExpression),
 		lvalues: make(map[string]memoryLocation),
+		lengths: make(map[string]symbolic.SymbolicExpression),
 	}
 	for _, param := range function.Params {
 		interpreter.frame().LocalMemory[localKey(param)] = interpreter.inputValue(param)
@@ -114,28 +116,44 @@ func (interpreter *Interpreter) inputValue(param *ssa.Parameter) symbolic.Symbol
 }
 
 func typeInfo(t types.Type) *symbolic.TypeInfo {
+	return typeInfoSeen(t, make(map[types.Type]*symbolic.TypeInfo))
+}
+
+func typeInfoSeen(t types.Type, seen map[types.Type]*symbolic.TypeInfo) *symbolic.TypeInfo {
+	if info, ok := seen[t]; ok {
+		return info
+	}
 	switch t := t.(type) {
 	case *types.Pointer:
-		return symbolic.PointerInfo(typeInfo(t.Elem()))
+		return symbolic.PointerInfo(typeInfoSeen(t.Elem(), seen))
 	case *types.Slice:
-		return symbolic.ArrayInfo(typeInfo(t.Elem()), -1)
+		return symbolic.ArrayInfo(typeInfoSeen(t.Elem(), seen), -1)
 	case *types.Array:
-		return symbolic.ArrayInfo(typeInfo(t.Elem()), int(t.Len()))
+		return symbolic.ArrayInfo(typeInfoSeen(t.Elem(), seen), int(t.Len()))
+	case *types.Interface:
+		return symbolic.PointerInfo(symbolic.ScalarInfo(symbolic.IntType))
 	case *types.Struct:
-		fields := make([]*symbolic.TypeInfo, t.NumFields())
-		for i := range fields {
-			fields[i] = typeInfo(t.Field(i).Type())
+		info := symbolic.StructInfo(t.String())
+		seen[t] = info
+		info.Fields = make([]*symbolic.TypeInfo, t.NumFields())
+		for i := range info.Fields {
+			info.Fields[i] = typeInfoSeen(t.Field(i).Type(), seen)
 		}
-		return symbolic.StructInfo(t.String(), fields...)
+		return info
 	case *types.Named:
-		if st, ok := t.Underlying().(*types.Struct); ok {
-			fields := make([]*symbolic.TypeInfo, st.NumFields())
-			for i := range fields {
-				fields[i] = typeInfo(st.Field(i).Type())
-			}
-			return symbolic.StructInfo(t.Obj().Name(), fields...)
+		if info, ok := seen[t]; ok {
+			return info
 		}
-		return typeInfo(t.Underlying())
+		if st, ok := t.Underlying().(*types.Struct); ok {
+			info := symbolic.StructInfo(t.Obj().Name())
+			seen[t] = info
+			info.Fields = make([]*symbolic.TypeInfo, st.NumFields())
+			for i := range info.Fields {
+				info.Fields[i] = typeInfoSeen(st.Field(i).Type(), seen)
+			}
+			return info
+		}
+		return typeInfoSeen(t.Underlying(), seen)
 	default:
 		return symbolic.ScalarInfo(expressionType(t))
 	}
@@ -156,6 +174,10 @@ func (interpreter *Interpreter) clone() Interpreter {
 	result.lvalues = make(map[string]memoryLocation, len(interpreter.lvalues))
 	for key, value := range interpreter.lvalues {
 		result.lvalues[key] = value
+	}
+	result.lengths = make(map[string]symbolic.SymbolicExpression, len(interpreter.lengths))
+	for key, value := range interpreter.lengths {
+		result.lengths[key] = value
 	}
 	result.CallStack = make([]CallStackFrame, len(interpreter.CallStack))
 	for i, frame := range interpreter.CallStack {
@@ -297,6 +319,11 @@ func (interpreter *Interpreter) resolveExpression(value ssa.Value) symbolic.Symb
 
 func (interpreter *Interpreter) allocate(info *symbolic.TypeInfo) *symbolic.Ref {
 	switch info.Kind {
+	case symbolic.RefType:
+		cell := interpreter.allocate(info.Target)
+		ref := symbolic.NewRef(cell.Address, info)
+		interpreter.Heap.AssignField(ref, 0, symbolic.NilRef(info.Target))
+		return ref
 	case symbolic.StructType:
 		return interpreter.Heap.AllocateStruct(info)
 	case symbolic.ArrayType:
@@ -353,15 +380,43 @@ func (interpreter *Interpreter) load(address *symbolic.Ref, key string) symbolic
 	return interpreter.Heap.GetFieldValue(address, 0)
 }
 
+func (interpreter *Interpreter) length(ref *symbolic.Ref) symbolic.SymbolicExpression {
+	key := ref.Address.String()
+	if value, ok := interpreter.lengths[key]; ok {
+		return value
+	}
+	value := interpreter.Heap.Length(ref)
+	interpreter.lengths[key] = value
+	return value
+}
+
 func (interpreter *Interpreter) call(instr *ssa.Call) []Interpreter {
 	if builtin, ok := instr.Call.Value.(*ssa.Builtin); ok {
 		switch builtin.Name() {
 		case "len", "cap":
 			ref := interpreter.resolveExpression(instr.Call.Args[0]).(*symbolic.Ref)
-			interpreter.assign(instr, interpreter.Heap.Length(ref))
+			interpreter.assign(instr, interpreter.length(ref))
+			return []Interpreter{*interpreter}
+		case "append":
+			ref := interpreter.resolveExpression(instr.Call.Args[0]).(*symbolic.Ref)
+			length := interpreter.length(ref)
+			for _, arg := range instr.Call.Args[1:] {
+				interpreter.Heap.AssignToArrayAt(ref, length, interpreter.resolveExpression(arg))
+				length = symbolic.NewBinaryOperation(length, symbolic.NewIntConstant(1), symbolic.ADD)
+			}
+			interpreter.lengths[ref.Address.String()] = length
+			interpreter.assign(instr, ref)
 			return []Interpreter{*interpreter}
 		}
 		panic(fmt.Sprintf("unsupported builtin %s", builtin.Name()))
+	}
+	if instr.Call.IsInvoke() {
+		if instr.Type() != nil {
+			interpreter.assign(instr, symbolic.NewSymbolicVariable(instr.Name(), expressionType(instr.Type())))
+		} else {
+			interpreter.frame().InstrIndex++
+		}
+		return []Interpreter{*interpreter}
 	}
 	callee := instr.Call.StaticCallee()
 	if callee == nil || len(callee.Blocks) == 0 {
