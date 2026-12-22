@@ -92,14 +92,14 @@ func f(a uint8, b float32, c bool) float32 {
 	}
 }
 
-func TestUnsupportedFunctionsAreSkipped(t *testing.T) {
+func TestPointerStructFunctionsGenerateExecutableCases(t *testing.T) {
 	code := generate(t, `
 type point struct{ x int }
 
 func f(p *point) int {
 	return p.x
 }`)
-	if !strings.Contains(code, "// f: тесты не сгенерированы") || strings.Contains(code, "import") {
-		t.Errorf("unexpected output:\n%s", code)
+	if strings.Contains(code, "// f: тесты не сгенерированы") || !strings.Contains(code, "f(&point{") {
+		t.Errorf("pointer struct argument was not generated:\n%s", code)
 	}
 }
