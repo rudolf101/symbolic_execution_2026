@@ -240,13 +240,13 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 		interpreter.assign(instr, interpreter.Heap.GetFieldValue(base, instr.Field))
 	case *ssa.IndexAddr:
 		base := interpreter.resolveExpression(instr.X).(*symbolic.Ref)
-		index := interpreter.resolveExpression(instr.Index)
+		index := normalizeArrayIndex(interpreter.resolveExpression(instr.Index))
 		ref := symbolic.NewRef(base.Address, typeInfo(instr.Type().Underlying().(*types.Pointer).Elem()))
 		interpreter.lvalues[localKey(instr)] = memoryLocation{base: base, index: index, array: true}
 		interpreter.assign(instr, ref)
 	case *ssa.Index:
 		base := interpreter.resolveExpression(instr.X).(*symbolic.Ref)
-		interpreter.assign(instr, interpreter.Heap.GetFromArrayAt(base, interpreter.resolveExpression(instr.Index)))
+		interpreter.assign(instr, interpreter.Heap.GetFromArrayAt(base, normalizeArrayIndex(interpreter.resolveExpression(instr.Index))))
 	case *ssa.MakeSlice:
 		interpreter.assign(instr, interpreter.Heap.AllocateArray(typeInfo(instr.Type().Underlying().(*types.Slice).Elem()), interpreter.resolveExpression(instr.Len)))
 	case *ssa.Slice:
@@ -333,12 +333,25 @@ func (interpreter *Interpreter) allocate(info *symbolic.TypeInfo) *symbolic.Ref 
 	}
 }
 
+func normalizeArrayIndex(index symbolic.SymbolicExpression) symbolic.SymbolicExpression {
+	if index.Type() == symbolic.IntType {
+		return index
+	}
+	if index.Type().IsInteger() {
+		return symbolic.NewConversion(index, symbolic.IntType)
+	}
+	return index
+}
+
 func (interpreter *Interpreter) store(instr *ssa.Store) {
 	address := interpreter.resolveExpression(instr.Addr).(*symbolic.Ref)
 	value := interpreter.resolveExpression(instr.Val)
 	if loc, ok := interpreter.lvalues[localKey(instr.Addr)]; ok {
 		if loc.array {
-			interpreter.Heap.AssignToArrayAt(loc.base, loc.index, value)
+			if loc.base.Target.Element != nil && value.Type() != loc.base.Target.Element.Kind && value.Type().IsInteger() && loc.base.Target.Element.Kind.IsInteger() {
+				value = symbolic.NewConversion(value, loc.base.Target.Element.Kind)
+			}
+			interpreter.Heap.AssignToArrayAt(loc.base, normalizeArrayIndex(loc.index), value)
 		} else {
 			interpreter.Heap.AssignField(loc.base, loc.field, value)
 		}

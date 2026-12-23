@@ -128,6 +128,9 @@ func (mem *SymbolicMemory) GetFromArray(ref *symbolic.Ref, index int) symbolic.S
 
 func (mem *SymbolicMemory) AssignToArrayAt(ref *symbolic.Ref, index symbolic.SymbolicExpression, value symbolic.SymbolicExpression) {
 	element := arrayElement(ref)
+	if value.Type().IsInteger() && element.Kind.IsInteger() && value.Type() != element.Kind {
+		value = symbolic.NewConversion(value, element.Kind)
+	}
 	key := arrayKey(element)
 	region := mem.region(key, arrayRegionSort(element))
 	contents := symbolic.NewArrayStore(read(region, ref.Address).(symbolic.ArrayExpression), index, toStorage(element, value))
@@ -136,6 +139,9 @@ func (mem *SymbolicMemory) AssignToArrayAt(ref *symbolic.Ref, index symbolic.Sym
 
 func (mem *SymbolicMemory) GetFromArrayAt(ref *symbolic.Ref, index symbolic.SymbolicExpression) symbolic.SymbolicExpression {
 	element := arrayElement(ref)
+	if index.Type() != symbolic.IntType && index.Type().IsInteger() {
+		index = symbolic.NewConversion(index, symbolic.IntType)
+	}
 	contents := read(mem.region(arrayKey(element), arrayRegionSort(element)), ref.Address).(symbolic.ArrayExpression)
 	return fromStorage(element, read(contents, index))
 }

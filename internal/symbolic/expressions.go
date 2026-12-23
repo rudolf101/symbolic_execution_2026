@@ -465,6 +465,9 @@ type ArrayStore struct {
 // NewArrayStore создаёт запись в массив
 func NewArrayStore(array ArrayExpression, index, value SymbolicExpression) *ArrayStore {
 	requireIndex(array.Sort(), index)
+	if array.Sort().Element != ArrayType && value.Type().IsInteger() && array.Sort().Element.IsInteger() && value.Type() != array.Sort().Element {
+		value = NewConversion(value, array.Sort().Element)
+	}
 	requireElement(array.Sort(), value)
 	return &ArrayStore{Array: array, Index: index, Value: value}
 }
