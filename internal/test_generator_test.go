@@ -92,14 +92,23 @@ func f(a uint8, b float32, c bool) float32 {
 	}
 }
 
-func TestUnsupportedFunctionsAreSkipped(t *testing.T) {
+func TestUnsignedSliceIndexFunctionsGenerateCases(t *testing.T) {
+	code := generate(t, `
+func f(a []rune, x rune) byte { if a == nil || len(a) <= int(x) || x < 1 { return 255 }; b := make([]rune, x); b[0] = 5; a[x] = x; if b[0]+a[x] > 7 { return 1 }; return 0 }
+`)
+	if strings.Contains(code, "тесты не сгенерированы") {
+		t.Fatalf("unsigned slice index was not generated:\n%s", code)
+	}
+}
+
+func TestPointerStructFunctionsGenerateExecutableCases(t *testing.T) {
 	code := generate(t, `
 type point struct{ x int }
 
 func f(p *point) int {
 	return p.x
 }`)
-	if !strings.Contains(code, "// f: тесты не сгенерированы") || strings.Contains(code, "import") {
-		t.Errorf("unexpected output:\n%s", code)
+	if strings.Contains(code, "// f: тесты не сгенерированы") || !strings.Contains(code, "f(&point{") {
+		t.Errorf("pointer struct argument was not generated:\n%s", code)
 	}
 }

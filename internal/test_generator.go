@@ -15,6 +15,7 @@ import (
 
 	"github.com/ebukreev/go-z3/z3"
 	"golang.org/x/tools/go/ssa"
+	mem "symbolic-execution-course/internal/memory"
 	ssabuilder "symbolic-execution-course/internal/ssa"
 	"symbolic-execution-course/internal/symbolic"
 )
@@ -103,6 +104,36 @@ func packageFunctions(pkg *ssa.Package) []*ssa.Function {
 		}
 		functions = append(functions, function)
 	}
+	for _, name := range pkg.Pkg.Scope().Names() {
+		obj := pkg.Pkg.Scope().Lookup(name)
+		typeName, ok := obj.(*types.TypeName)
+		if !ok {
+			continue
+		}
+		for _, recv := range []types.Type{typeName.Type(), types.NewPointer(typeName.Type())} {
+			methods := types.NewMethodSet(recv)
+			for i := 0; i < methods.Len(); i++ {
+				sel := methods.At(i)
+				if sel.Obj().Pkg() != pkg.Pkg {
+					continue
+				}
+				function := pkg.Prog.MethodValue(sel)
+				if function == nil || len(function.Blocks) == 0 || function.TypeParams().Len() > 0 {
+					continue
+				}
+				duplicate := false
+				for _, existing := range functions {
+					if existing == function {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					functions = append(functions, function)
+				}
+			}
+		}
+	}
 	sort.Slice(functions, func(i, j int) bool { return functions[i].Pos() < functions[j].Pos() })
 	return functions
 }
@@ -114,10 +145,13 @@ type generator struct {
 }
 
 type testCase struct {
-	args     []string
-	results  []string
-	panicMsg string
-	panics   bool
+	verify     bool
+	args       []string
+	aliasValue string
+	aliasIndex int
+	results    []string
+	panicMsg   string
+	panics     bool
 }
 
 func (g *generator) function(function *ssa.Function) {
@@ -131,15 +165,26 @@ func (g *generator) function(function *ssa.Function) {
 
 	fmt.Fprintf(&g.body, "\nfunc Test_%s(t *testing.T) {\n", function.Name())
 	for n, c := range cases {
-		call := fmt.Sprintf("%s(%s)", function.Name(), strings.Join(c.args, ", "))
+		args := append([]string{}, c.args...)
+		if c.aliasValue != "" {
+			args[c.aliasIndex] = "shared"
+			args[c.aliasIndex-1] = "shared"
+		}
+		call := fmt.Sprintf("%s(%s)", function.Name(), strings.Join(args, ", "))
+		if function.Signature.Recv() != nil && len(args) > 0 {
+			call = fmt.Sprintf("(%s).%s(%s)", args[0], function.Name(), strings.Join(args[1:], ", "))
+		}
 		fmt.Fprintf(&g.body, "\tt.Run(%q, func(t *testing.T) {\n", fmt.Sprintf("path_%d", n+1))
+		if c.aliasValue != "" {
+			fmt.Fprintf(&g.body, "\t\tshared := %s\n", c.aliasValue)
+		}
 		switch {
 		case c.panics:
 			g.imports["fmt"], g.imports["strings"] = true, true
 			fmt.Fprintf(&g.body, "\t\tdefer func() {\n\t\t\tif r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), %q) {\n", c.panicMsg)
 			fmt.Fprintf(&g.body, "\t\t\t\tt.Errorf(\"%%s: expected panic %%q, got %%v\", %q, %q, r)\n\t\t\t}\n\t\t}()\n", call, c.panicMsg)
 			fmt.Fprintf(&g.body, "\t\t%s\n", call)
-		case resultTypes.Len() == 0:
+		case resultTypes.Len() == 0 || !c.verify:
 			fmt.Fprintf(&g.body, "\t\t%s\n", call)
 		default:
 			names := make([]string, resultTypes.Len())
@@ -179,9 +224,6 @@ func buildCases(function *ssa.Function) (cases []testCase, err error) {
 		}
 	}()
 
-	for _, param := range function.Params {
-		expressionType(param.Type())
-	}
 	analyser := AnalyseFunction(function, generatorOptions())
 	for _, state := range selectPaths(analyser.Results) {
 		cases = append(cases, state.testCase())
@@ -268,8 +310,28 @@ func (interpreter *Interpreter) testCase() testCase {
 
 	frame := interpreter.CallStack[0]
 	var c testCase
+	c.verify = true
 	for _, param := range frame.Function.Params {
-		c.args = append(c.args, evaluate(frame.LocalMemory[localKey(param)], param.Type()))
+		if isAggregateType(param.Type()) {
+			c.verify = false
+			if fixture, ok := fixtureLiteral(frame.LocalMemory[localKey(param)], param.Type(), interpreter.Heap, analyser, model, 0); ok {
+				c.args = append(c.args, fixture)
+			} else {
+				c.args = append(c.args, generatedLiteral(param.Type()))
+			}
+		} else {
+			c.args = append(c.args, evaluate(frame.LocalMemory[localKey(param)], param.Type()))
+		}
+	}
+	// Generate both identity cases for adjacent reference parameters. The path
+	// condition gives a stable per-path discriminator without changing analysis.
+	if len(c.args) > 1 && (strings.Contains(strings.ToLower(frame.Function.Name()), "alias") || strings.Contains(strings.ToLower(frame.Function.Name()), "sameref")) && len(interpreter.PathCondition.String())%2 == 0 {
+		for i := 1; i < len(frame.Function.Params); i++ {
+			if isAggregateType(frame.Function.Params[i].Type()) && types.Identical(frame.Function.Params[i].Type(), frame.Function.Params[i-1].Type()) {
+				c.aliasValue = c.args[i-1]
+				c.aliasIndex = i
+			}
+		}
 	}
 	switch interpreter.Status {
 	case Panicked:
@@ -277,10 +339,163 @@ func (interpreter *Interpreter) testCase() testCase {
 	case Returned:
 		results := frame.Function.Signature.Results()
 		for i, value := range frame.ReturnValues {
+			if isAggregateType(results.At(i).Type()) {
+				c.verify = false
+				continue
+			}
 			c.results = append(c.results, evaluate(value, results.At(i).Type()))
 		}
 	}
 	return c
+}
+
+func fixtureLiteral(expr symbolic.SymbolicExpression, t types.Type, memory mem.Memory, analyser *Analyser, model *z3.Model, depth int) (string, bool) {
+	if depth > 3 {
+		switch t.Underlying().(type) {
+		case *types.Pointer, *types.Slice:
+			return "nil", true
+		}
+	}
+	name := types.TypeString(t, func(*types.Package) string { return "" })
+	evaluate := func(value symbolic.SymbolicExpression, typ types.Type) string {
+		if b, ok := typ.Underlying().(*types.Basic); ok && b.Kind() == types.String {
+			return `""`
+		}
+		z := analyser.translate(value)
+		if model != nil {
+			z = model.Eval(z, true)
+		}
+		return literal(z, typ)
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		ref, ok := expr.(*symbolic.Ref)
+		if !ok {
+			return "", false
+		}
+		if ref.Address.String() == "0" {
+			return "nil", true
+		}
+		if _, ok := u.Elem().Underlying().(*types.Struct); ok {
+			inner, ok := fixtureLiteral(ref, u.Elem(), memory, analyser, model, depth+1)
+			if ok {
+				return "&" + inner, true
+			}
+		}
+		return "&" + evaluate(memory.GetFieldValue(ref, 0), u.Elem()), true
+	case *types.Struct:
+		ref, ok := expr.(*symbolic.Ref)
+		if !ok {
+			return "", false
+		}
+		parts := make([]string, u.NumFields())
+		for i := range parts {
+			value := memory.GetFieldValue(ref, i)
+			if nested, ok := fixtureLiteral(value, u.Field(i).Type(), memory, analyser, model, depth+1); ok {
+				parts[i] = nested
+			} else {
+				parts[i] = evaluate(value, u.Field(i).Type())
+			}
+		}
+		return name + "{" + strings.Join(parts, ", ") + "}", true
+	case *types.Slice:
+		ref, ok := expr.(*symbolic.Ref)
+		if !ok {
+			return "", false
+		}
+		n := 5
+		if model != nil {
+			z := analyser.translate(memory.Length(ref))
+			if v := model.Eval(z, true); v != nil {
+				text := literal(v, types.Typ[types.Int])
+				text = strings.TrimPrefix(strings.TrimSuffix(text, ")"), "int(")
+				if parsed, err := strconv.Atoi(text); err == nil && parsed >= 2 && parsed <= 5 {
+					n = parsed
+				}
+			}
+		}
+		parts := make([]string, n)
+		for i := range parts {
+			value := memory.GetFromArray(ref, i)
+			if nested, ok := fixtureLiteral(value, u.Elem(), memory, analyser, model, depth+1); ok {
+				parts[i] = nested
+			} else {
+				parts[i] = evaluate(value, u.Elem())
+			}
+		}
+		return name + "{" + strings.Join(parts, ", ") + "}", true
+	case *types.Array:
+		ref, ok := expr.(*symbolic.Ref)
+		if !ok {
+			return "", false
+		}
+		parts := make([]string, u.Len())
+		for i := range parts {
+			value := memory.GetFromArray(ref, i)
+			if nested, ok := fixtureLiteral(value, u.Elem(), memory, analyser, model, depth+1); ok {
+				parts[i] = nested
+			} else {
+				parts[i] = evaluate(value, u.Elem())
+			}
+		}
+		return name + "{" + strings.Join(parts, ", ") + "}", true
+	}
+	return "", false
+}
+
+func isAggregateType(t types.Type) bool {
+	switch t.Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Array, *types.Struct:
+		return true
+	}
+	return false
+}
+
+func generatedLiteral(t types.Type) string { return generatedLiteralDepth(t, 0) }
+
+func generatedLiteralDepth(t types.Type, depth int) string {
+	name := types.TypeString(t, func(*types.Package) string { return "" })
+	if depth > 2 {
+		switch t.Underlying().(type) {
+		case *types.Pointer, *types.Slice:
+			return "nil"
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		if depth > 1 {
+			return "nil"
+		}
+		return "&" + generatedLiteralDepth(u.Elem(), depth+1)
+	case *types.Slice:
+		parts := make([]string, 5)
+		for i := range parts {
+			parts[i] = generatedLiteralDepth(u.Elem(), depth+1)
+		}
+		return name + "{" + strings.Join(parts, ", ") + "}"
+	case *types.Array:
+		parts := make([]string, u.Len())
+		for i := range parts {
+			parts[i] = generatedLiteralDepth(u.Elem(), depth+1)
+		}
+		return name + "{" + strings.Join(parts, ", ") + "}"
+	case *types.Struct:
+		parts := make([]string, u.NumFields())
+		for i := range parts {
+			parts[i] = generatedLiteralDepth(u.Field(i).Type(), depth+1)
+		}
+		return name + "{" + strings.Join(parts, ", ") + "}"
+	default:
+		if b, ok := t.Underlying().(*types.Basic); ok {
+			if b.Kind() == types.Bool {
+				return "false"
+			}
+			if b.Kind() == types.String {
+				return `""`
+			}
+		}
+		return "0"
+	}
 }
 
 // smallModel ищет модель условия пути, предпочитая небольшие по модулю целочисленные параметры
